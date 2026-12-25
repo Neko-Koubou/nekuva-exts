@@ -15,21 +15,20 @@ import org.nekosukuriputo.nekuva.parsers.util.*
 import org.nekosukuriputo.nekuva.parsers.util.json.*
 import java.text.SimpleDateFormat
 import java.util.*
-import java.util.concurrent.ConcurrentHashMap
 
 @MangaSourceParser("IKIRU", "Ikiru", "id")
 internal class Ikiru(context: MangaLoaderContext) :
-	PagedMangaParser(context, MangaParserSource.IKIRU, 21) {
+	PagedMangaParser(context, MangaParserSource.IKIRU, 20) {
 
 	override val configKeyDomain = ConfigKey.Domain(
+		"v1.ikiru.ws",
 		"11.ikiru.wtf",
 		"10.ikiru.wtf",
 		"09.ikiru.wtf",
 		"07.ikiru.wtf",
 	)
 
-	private val defaultCdnUrl = "https://cdn.ikiru.id"
-	private val genreSlugToId = ConcurrentHashMap<String, String>()
+	private val defaultCdnUrl = "https://cdn.ikiru.app"
 
 	override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
 		super.onCreateConfig(keys)
@@ -42,22 +41,19 @@ internal class Ikiru(context: MangaLoaderContext) :
 		.build()
 
 	override val availableSortOrders: Set<SortOrder> = EnumSet.of(
-		SortOrder.UPDATED,
-		SortOrder.UPDATED_ASC,
 		SortOrder.POPULARITY,
-		SortOrder.POPULARITY_ASC,
+		SortOrder.UPDATED,
+		SortOrder.NEWEST,
 		SortOrder.RATING,
-		SortOrder.RATING_ASC,
 		SortOrder.ALPHABETICAL,
-		SortOrder.ALPHABETICAL_DESC,
 	)
 
 	override val filterCapabilities: MangaListFilterCapabilities
 		get() = MangaListFilterCapabilities(
 			isMultipleTagsSupported = true,
+			isTagsExclusionSupported = true,
 			isSearchSupported = true,
 			isSearchWithFiltersSupported = true,
-			isYearRangeSupported = true,
 			isAuthorSearchSupported = true,
 		)
 
@@ -77,107 +73,87 @@ internal class Ikiru(context: MangaLoaderContext) :
 	)
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-		if (filter.tags.any { !UUID_REGEX.matches(it.key) } && genreSlugToId.isEmpty()) {
-			runCatchingCancellable { fetchAvailableTags() }
-		}
-
-		val url = urlBuilder().addPathSegments("api/public/library/search").apply {
+		val url = urlBuilder().addPathSegments("api/v1/series").apply {
 			addQueryParameter("page", page.toString())
-			addQueryParameter(
-				"sortBy",
-				when (order) {
-					SortOrder.UPDATED, SortOrder.UPDATED_ASC -> "updated"
-					SortOrder.POPULARITY, SortOrder.POPULARITY_ASC -> "popular"
-					SortOrder.RATING, SortOrder.RATING_ASC -> "rating"
-					SortOrder.ALPHABETICAL, SortOrder.ALPHABETICAL_DESC -> "title"
-					else -> "popular"
-				},
-			)
+			addQueryParameter("limit", pageSize.toString())
 			addQueryParameter(
 				"sort",
 				when (order) {
-					SortOrder.UPDATED_ASC,
-					SortOrder.POPULARITY_ASC,
-					SortOrder.RATING_ASC,
-					SortOrder.ALPHABETICAL,
-					-> "asc"
-
-					else -> "desc"
+					SortOrder.POPULARITY -> "popular"
+					SortOrder.UPDATED -> "update"
+					SortOrder.NEWEST -> "added"
+					SortOrder.RATING -> "rating"
+					SortOrder.ALPHABETICAL -> "title"
+					else -> "popular"
 				},
 			)
 
 			filter.query?.trim()?.takeIf { it.isNotEmpty() }?.let { query ->
-				addQueryParameter("query", query)
+				addQueryParameter("q", query)
 			}
 
 			filter.author?.trim()?.takeIf { it.isNotEmpty() }?.let { author ->
 				addQueryParameter("author", author)
 			}
 
-			for (tag in filter.tags) {
-				val resolvedId = resolveGenreId(tag)
-				if (resolvedId != null) {
-					addQueryParameter("genre", resolvedId)
+			if (filter.tags.isNotEmpty()) {
+				val genresParam = filter.tags.mapNotNull(::resolveGenreParam).joinToString(",")
+				if (genresParam.isNotEmpty()) {
+					addQueryParameter("genre", genresParam)
 				}
 			}
 
-			for (type in filter.types) {
-				val typeParam = when (type) {
-					ContentType.MANGA -> "MANGA"
-					ContentType.MANHWA -> "MANHWA"
-					ContentType.MANHUA -> "MANHUA"
-					ContentType.NOVEL -> "NOVEL"
+			if (filter.tagsExclude.isNotEmpty()) {
+				val excludeParam = filter.tagsExclude.mapNotNull(::resolveGenreParam).joinToString(",")
+				if (excludeParam.isNotEmpty()) {
+					addQueryParameter("exclude", excludeParam)
+				}
+			}
+
+			// /api/v1/series only accepts a single type value
+			filter.types.firstNotNullOfOrNull { type ->
+				when (type) {
+					ContentType.MANGA -> "Manga"
+					ContentType.MANHWA -> "Manhwa"
+					ContentType.MANHUA -> "Manhua"
+					ContentType.NOVEL -> "Novel"
 					else -> null
 				}
-				if (typeParam != null) {
-					addQueryParameter("type", typeParam)
-				}
+			}?.let { typeParam ->
+				addQueryParameter("type", typeParam)
 			}
 
-			for (state in filter.states) {
-				val statusParam = when (state) {
-					MangaState.ONGOING -> "ONGOING"
-					MangaState.FINISHED -> "COMPLETED"
-					MangaState.PAUSED -> "HIATUS"
+			// /api/v1/series only accepts a single status value
+			filter.states.firstNotNullOfOrNull { state ->
+				when (state) {
+					MangaState.ONGOING -> "Ongoing"
+					MangaState.FINISHED -> "Completed"
+					MangaState.PAUSED -> "Hiatus"
 					else -> null
 				}
-				if (statusParam != null) {
-					addQueryParameter("status", statusParam)
-				}
-			}
-
-			if (filter.year != YEAR_UNKNOWN) {
-				addQueryParameter("yearFrom", filter.year.toString())
-				addQueryParameter("yearTo", filter.year.toString())
-			} else {
-				if (filter.yearFrom != YEAR_UNKNOWN) {
-					addQueryParameter("yearFrom", filter.yearFrom.toString())
-				}
-				if (filter.yearTo != YEAR_UNKNOWN) {
-					addQueryParameter("yearTo", filter.yearTo.toString())
-				}
+			}?.let { statusParam ->
+				addQueryParameter("status", statusParam)
 			}
 		}.build()
 
 		val json = webClient.httpGet(url).parseJson()
-		val mangas = json.optJSONObject("data")?.optJSONArray("mangas") ?: return emptyList()
+		val items = json.optJSONArray("data") ?: return emptyList()
 
-		return mangas.mapJSON { jo ->
+		return items.mapJSON { jo ->
 			val slug = jo.getString("slug")
 			val relativeUrl = "/manga/$slug/"
-			val metadata = jo.optJSONObject("metadata")
 			Manga(
 				id = generateUid(relativeUrl),
 				url = relativeUrl,
-				publicUrl = "https://$domain$relativeUrl",
+				publicUrl = "https://$domain/series/$slug",
 				title = jo.getString("title"),
-				altTitles = emptySet(),
-				coverUrl = resolveImageUrl(jo.getStringOrNull("featuredImage")),
+				altTitles = parseAltTitles(jo.opt("altTitles")),
+				coverUrl = resolveImageUrl(jo.getStringOrNull("coverUrl")),
 				largeCoverUrl = null,
-				description = jo.getStringOrNull("description")?.let(::cleanHtmlDescription),
-				rating = parseScore(metadata),
-				tags = parseGenres(metadata?.optJSONArray("genre")),
-				authors = parseNames(metadata?.optJSONArray("author")),
+				description = jo.getStringOrNull("synopsis")?.let(::cleanHtmlDescription),
+				rating = parseRating(jo.opt("rating")),
+				tags = parseGenres(jo.optJSONArray("genreList") ?: jo.optJSONArray("genres")),
+				authors = parseAuthors(jo),
 				state = parseState(jo.getStringOrNull("status")),
 				contentRating = if (jo.getBooleanOrDefault("isAdult", false)) ContentRating.ADULT else null,
 				source = source,
@@ -188,48 +164,35 @@ internal class Ikiru(context: MangaLoaderContext) :
 	override suspend fun getDetails(manga: Manga): Manga {
 		val slug = extractMangaSlug(manga.url)
 		val detailUrl = urlBuilder()
-			.addPathSegments("api/public/manga")
+			.addPathSegments("api/v1/series")
 			.addPathSegment(slug)
 			.build()
 
 		val json = webClient.httpGet(detailUrl).parseJson()
 		val data = json.getJSONObject("data")
 		val realSlug = data.getStringOrNull("slug") ?: slug
-		val metadata = data.optJSONObject("metadata")
 
-		val coverUrl = resolveImageUrl(data.getStringOrNull("featuredImage")) ?: manga.coverUrl
-		val largeCoverUrl = resolveImageUrl(data.getStringOrNull("backgroundImage")) ?: coverUrl
-		val parsedTags = parseGenres(metadata?.optJSONArray("genre"))
-		val parsedAuthors = parseNames(metadata?.optJSONArray("author"))
-		val parsedAltTitles = parseAltTitles(metadata?.opt("alternateTitles"))
-		val parsedRating = parseScore(metadata)
-
-		val chaptersObj = data.optJSONObject("chapters")
-		val hasMore = chaptersObj?.getBooleanOrDefault("hasMore", false) ?: true
-		val inlineChapters = chaptersObj?.optJSONArray("chapters")
-		val chaptersArray = if (!hasMore && inlineChapters != null) {
-			inlineChapters
-		} else {
-			val chaptersUrl = urlBuilder()
-				.addPathSegments("api/public/manga")
-				.addPathSegment(realSlug)
-				.addPathSegment("chapter")
-				.addQueryParameter("all", "true")
-				.build()
-			webClient.httpGet(chaptersUrl).parseJson()
-				.optJSONObject("data")
-				?.optJSONArray("chapters")
-				?: JSONArray()
-		}
+		val coverUrl = resolveImageUrl(data.getStringOrNull("coverUrl") ?: data.getStringOrNull("img")) ?: manga.coverUrl
+		val largeCoverUrl = resolveImageUrl(data.getStringOrNull("backdropUrl")) ?: coverUrl
+		val parsedTags = parseGenres(
+			data.optJSONArray("genreObjects") ?: data.optJSONArray("genreList") ?: data.optJSONArray("genres"),
+		)
+		val parsedAuthors = parseAuthors(data)
+		val parsedAltTitles = parseAltTitles(data.opt("altTitles"))
+		val parsedRating = parseRating(data.opt("rating"))
+		val chaptersArray = data.optJSONArray("chapters") ?: JSONArray()
 
 		val chapters = chaptersArray.mapChapters(reversed = true) { _, ch ->
-			val number = ch.getFloatOrDefault("number", -1f)
-			val numberStr = formatChapterNumber(ch.opt("number"), number)
+			val number = ch.getFloatOrDefault("chapterNumber", -1f)
+			val numberStr = formatChapterNumber(ch.opt("chapterNumber"), number)
 			if (numberStr.isEmpty()) return@mapChapters null
 			val chapterUrl = "/manga/$realSlug/chapter-$numberStr/"
-			val title = ch.getStringOrNull("title") ?: "Chapter $numberStr"
-			val uploadDate = (ch.getStringOrNull("updatedAt") ?: ch.getStringOrNull("createdAt"))
-				?.parseIsoDate() ?: 0L
+			val title = ch.getStringOrNull("title")?.takeIf { it.isNotBlank() } ?: "Chapter $numberStr"
+			val uploadDate = (
+				ch.getStringOrNull("publishedAt")
+					?: ch.getStringOrNull("updatedAt")
+					?: ch.getStringOrNull("createdAt")
+				)?.parseIsoDate() ?: 0L
 
 			MangaChapter(
 				id = generateUid(chapterUrl),
@@ -245,10 +208,10 @@ internal class Ikiru(context: MangaLoaderContext) :
 		}
 
 		return manga.copy(
-			publicUrl = "https://$domain/manga/$realSlug/",
+			publicUrl = "https://$domain/series/$realSlug",
 			title = data.getStringOrNull("title") ?: manga.title,
 			altTitles = parsedAltTitles.ifEmpty { manga.altTitles },
-			description = data.getStringOrNull("description")?.let(::cleanHtmlDescription) ?: manga.description,
+			description = data.getStringOrNull("synopsis")?.let(::cleanHtmlDescription) ?: manga.description,
 			coverUrl = coverUrl,
 			largeCoverUrl = largeCoverUrl,
 			rating = if (parsedRating != RATING_UNKNOWN) parsedRating else manga.rating,
@@ -261,10 +224,7 @@ internal class Ikiru(context: MangaLoaderContext) :
 	}
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-		val afterManga = chapter.url.substringBefore('?').substringAfter("/manga/", "").trim('/')
-		val mangaSlug = safeUrlDecode(afterManga.substringBefore('/'))
-		val chapterSegment = afterManga.substringAfter('/', "")
-		val rawNum = chapterSegment.removePrefix("chapter-").trim('/')
+		val (mangaSlug, rawNum) = extractChapterParts(chapter.url)
 		val candidateNum = if (LEGACY_WP_POST_ID_REGEX.containsMatchIn(rawNum)) {
 			rawNum.substringBeforeLast('.')
 		} else {
@@ -282,12 +242,12 @@ internal class Ikiru(context: MangaLoaderContext) :
 			}
 		}
 
-		val medias = data?.optJSONArray("medias") ?: return emptyList()
-		val indexedUrls = ArrayList<Pair<Int, String>>(medias.length())
-		for (i in 0 until medias.length()) {
-			val item = medias.getJSONObject(i)
-			val filePath = item.getStringOrNull("filePath") ?: continue
-			val imageUrl = resolveImageUrl(filePath) ?: continue
+		val pages = data?.optJSONArray("pages") ?: return emptyList()
+		val indexedUrls = ArrayList<Pair<Int, String>>(pages.length())
+		for (i in 0 until pages.length()) {
+			val item = pages.getJSONObject(i)
+			val rawImage = item.getStringOrNull("imageUrl") ?: item.getStringOrNull("filePath") ?: continue
+			val imageUrl = resolveImageUrl(rawImage) ?: continue
 			val pageNum = item.optInt("pageNumber", i)
 			indexedUrls.add(pageNum to imageUrl)
 		}
@@ -306,17 +266,18 @@ internal class Ikiru(context: MangaLoaderContext) :
 
 	private suspend fun fetchChapterJson(mangaSlug: String, chapterNumber: String): JSONObject {
 		val url = urlBuilder()
-			.addPathSegments("api/public/chapter")
+			.addPathSegments("api/v1/series")
+			.addPathSegment(mangaSlug)
+			.addPathSegment("chapters")
 			.addPathSegment(chapterNumber)
-			.addQueryParameter("mangaSlug", mangaSlug)
 			.build()
 		return webClient.httpGet(url).parseJson()
 	}
 
 	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
 		val segments = link.pathSegments.filter { it.isNotEmpty() }
-		val mangaIndex = segments.indexOf("manga")
-		val slug = if (mangaIndex != -1) segments.getOrNull(mangaIndex + 1) else null
+		val baseIndex = segments.indexOf("series").takeIf { it != -1 } ?: segments.indexOf("manga")
+		val slug = if (baseIndex != -1) segments.getOrNull(baseIndex + 1) else null
 		if (slug.isNullOrEmpty()) return null
 		val relativeUrl = "/manga/$slug/"
 		return resolver.resolveManga(
@@ -327,27 +288,22 @@ internal class Ikiru(context: MangaLoaderContext) :
 	}
 
 	private suspend fun fetchAvailableTags(): Set<MangaTag> {
-		val json = webClient.httpGet("https://$domain/api/user/genres").parseJson()
-		val allGenres = json.optJSONObject("data")?.optJSONArray("allGenres") ?: return emptySet()
+		val json = webClient.httpGet("https://$domain/api/v1/genres").parseJson()
+		val allGenres = json.optJSONArray("data") ?: return emptySet()
 		val tags = LinkedHashSet<MangaTag>(allGenres.length())
-		val seenTitles = HashSet<String>(allGenres.length())
+		val seenKeys = HashSet<String>(allGenres.length())
 
 		for (i in 0 until allGenres.length()) {
 			val item = allGenres.getJSONObject(i)
-			val id = item.getStringOrNull("id") ?: continue
-			val rawName = item.getStringOrNull("name")?.trim() ?: continue
-			val slug = item.getStringOrNull("slug")?.trim()
-			if (!slug.isNullOrEmpty()) {
-				genreSlugToId[slug.lowercase(Locale.ROOT)] = id
-			}
-			genreSlugToId[rawName.lowercase(Locale.ROOT)] = id
-
-			val title = rawName.toTitleCase(sourceLocale)
-			if (seenTitles.add(title.lowercase(Locale.ROOT))) {
+			if (item.optInt("seriesCount", 1) <= 0) continue
+			val rawName = item.getStringOrNull("name")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+			val slug = item.getStringOrNull("slug")?.trim()?.takeIf { it.isNotEmpty() }
+				?: rawName.lowercase(Locale.ROOT)
+			if (seenKeys.add(slug.lowercase(Locale.ROOT))) {
 				tags.add(
 					MangaTag(
-						key = id,
-						title = title,
+						key = slug,
+						title = rawName.toTitleCase(sourceLocale),
 						source = source,
 					),
 				)
@@ -357,52 +313,73 @@ internal class Ikiru(context: MangaLoaderContext) :
 		return tags
 	}
 
-	private fun resolveGenreId(tag: MangaTag): String? {
-		if (UUID_REGEX.matches(tag.key)) {
-			return tag.key
+	private fun resolveGenreParam(tag: MangaTag): String? {
+		val key = tag.key.trim()
+		if (key.isEmpty() || UUID_REGEX.matches(key)) {
+			return tag.title.trim().takeIf { it.isNotEmpty() }
 		}
-		return genreSlugToId[tag.key.lowercase(Locale.ROOT)]
-			?: genreSlugToId[tag.title.lowercase(Locale.ROOT)]
+		return key
 	}
 
 	private fun parseGenres(array: JSONArray?): Set<MangaTag> {
 		if (array == null) return emptySet()
 		val tags = LinkedHashSet<MangaTag>(array.length())
+		val seenKeys = HashSet<String>(array.length())
 		for (i in 0 until array.length()) {
-			val item = array.getJSONObject(i)
-			val id = item.getStringOrNull("id") ?: continue
-			val rawName = item.getStringOrNull("name")?.trim() ?: continue
-			val slug = item.getStringOrNull("slug")?.trim()
-			if (!slug.isNullOrEmpty()) {
-				genreSlugToId[slug.lowercase(Locale.ROOT)] = id
+			val item = array.opt(i)
+			val rawName: String
+			val slug: String
+			when (item) {
+				is JSONObject -> {
+					rawName = item.getStringOrNull("name")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+					slug = item.getStringOrNull("slug")?.trim()?.takeIf { it.isNotEmpty() }
+						?: rawName.lowercase(Locale.ROOT)
+				}
+
+				is String -> {
+					rawName = item.trim().takeIf { it.isNotEmpty() } ?: continue
+					slug = rawName.lowercase(Locale.ROOT)
+				}
+
+				else -> continue
 			}
-			genreSlugToId[rawName.lowercase(Locale.ROOT)] = id
-			tags.add(
-				MangaTag(
-					key = id,
-					title = rawName.toTitleCase(sourceLocale),
-					source = source,
-				),
-			)
+			if (seenKeys.add(slug.lowercase(Locale.ROOT))) {
+				tags.add(
+					MangaTag(
+						key = slug,
+						title = rawName.toTitleCase(sourceLocale),
+						source = source,
+					),
+				)
+			}
 		}
 		return tags
 	}
 
-	private fun parseNames(array: JSONArray?): Set<String> {
-		if (array == null) return emptySet()
-		val names = LinkedHashSet<String>(array.length())
-		for (i in 0 until array.length()) {
-			val item = array.opt(i)
-			val name = when (item) {
-				is JSONObject -> item.getStringOrNull("name")?.trim()
-				is String -> item.trim()
-				else -> null
+	private fun parseAuthors(obj: JSONObject): Set<String> {
+		val creators = obj.optJSONArray("creators")
+		if (creators != null) {
+			val authorNames = LinkedHashSet<String>()
+			val fallbackNames = LinkedHashSet<String>()
+			for (i in 0 until creators.length()) {
+				val creator = creators.optJSONObject(i) ?: continue
+				val name = creator.getStringOrNull("name")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+				val role = creator.getStringOrNull("role")?.trim()?.lowercase(Locale.ROOT)
+				if (role == "author") {
+					authorNames.add(name)
+				} else {
+					fallbackNames.add(name)
+				}
 			}
-			if (!name.isNullOrEmpty()) {
-				names.add(name)
-			}
+			if (authorNames.isNotEmpty()) return authorNames
+			if (fallbackNames.isNotEmpty()) return fallbackNames
 		}
-		return names
+		val rawAuthor = obj.getStringOrNull("author")?.trim()
+		return if (!rawAuthor.isNullOrEmpty() && rawAuthor != "-") {
+			setOf(rawAuthor)
+		} else {
+			emptySet()
+		}
 	}
 
 	private fun parseAltTitles(raw: Any?): Set<String> {
@@ -431,8 +408,12 @@ internal class Ikiru(context: MangaLoaderContext) :
 		}
 	}
 
-	private fun parseScore(metadata: JSONObject?): Float {
-		val score = metadata?.getFloatOrDefault("score", -1f) ?: -1f
+	private fun parseRating(raw: Any?): Float {
+		val score = when (raw) {
+			is Number -> raw.toFloat()
+			is String -> raw.trim().toFloatOrNull() ?: -1f
+			else -> -1f
+		}
 		return if (score > 0f) (score / 10f).coerceIn(0f, 1f) else RATING_UNKNOWN
 	}
 
@@ -461,13 +442,30 @@ internal class Ikiru(context: MangaLoaderContext) :
 
 	private fun extractMangaSlug(rawUrl: String): String {
 		val withoutQuery = rawUrl.substringBefore('?')
-		val afterManga = if ("/manga/" in withoutQuery) {
-			withoutQuery.substringAfter("/manga/")
-		} else {
-			withoutQuery
+		val afterPrefix = when {
+			"/series/" in withoutQuery -> withoutQuery.substringAfter("/series/")
+			"/manga/" in withoutQuery -> withoutQuery.substringAfter("/manga/")
+			else -> withoutQuery
 		}
-		val segment = afterManga.trim('/').substringBefore('/')
+		val segment = afterPrefix.trim('/').substringBefore('/')
 		return safeUrlDecode(segment)
+	}
+
+	private fun extractChapterParts(rawUrl: String): Pair<String, String> {
+		val withoutQuery = rawUrl.substringBefore('?')
+		val afterPrefix = when {
+			"/series/" in withoutQuery -> withoutQuery.substringAfter("/series/")
+			"/manga/" in withoutQuery -> withoutQuery.substringAfter("/manga/")
+			else -> withoutQuery
+		}.trim('/')
+		val mangaSlug = safeUrlDecode(afterPrefix.substringBefore('/'))
+		val rest = afterPrefix.substringAfter('/', "")
+		val rawNum = when {
+			rest.startsWith("chapter/") -> rest.removePrefix("chapter/").substringBefore('/')
+			rest.startsWith("chapter-") -> rest.removePrefix("chapter-").substringBefore('/')
+			else -> rest.substringBefore('/')
+		}.trim('/')
+		return mangaSlug to rawNum
 	}
 
 	private fun safeUrlDecode(value: String): String {
@@ -480,6 +478,13 @@ internal class Ikiru(context: MangaLoaderContext) :
 	}
 
 	private fun formatChapterNumber(raw: Any?, floatVal: Float): String {
+		if (raw == null || raw === JSONObject.NULL) {
+			return if (floatVal >= 0f) {
+				if (floatVal % 1f == 0f) floatVal.toInt().toString() else floatVal.toString()
+			} else {
+				""
+			}
+		}
 		return when (raw) {
 			is Number -> {
 				val d = raw.toDouble()
@@ -498,6 +503,7 @@ internal class Ikiru(context: MangaLoaderContext) :
 	private fun String.parseIsoDate(): Long {
 		return try {
 			val normalized = replace(REGEX_MILLIS_UTC, "Z")
+				.replace("+00:00", "Z")
 			SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
 				.apply {
 					timeZone = TimeZone.getTimeZone("UTC")
@@ -511,7 +517,7 @@ internal class Ikiru(context: MangaLoaderContext) :
 	private companion object {
 		val UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 		val LEGACY_WP_POST_ID_REGEX = Regex("\\.\\d{5,}$")
-		val REGEX_MILLIS_UTC = Regex("\\.\\d+Z$")
+		val REGEX_MILLIS_UTC = Regex("\\.\\d+(?=Z$|\\+00:00$)")
 		val REGEX_PERCENT_ENCODED = Regex("%[0-9a-fA-F]{2}")
 	}
 }

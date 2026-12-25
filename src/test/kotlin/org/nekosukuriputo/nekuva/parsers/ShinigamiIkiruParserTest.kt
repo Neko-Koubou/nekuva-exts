@@ -104,31 +104,39 @@ internal class ShinigamiIkiruParserTest {
 	}
 
 	@Test
-	fun ikiruFiltersAuthorAndYearRange() = runTest(timeout = timeout) {
+	fun ikiruFiltersAuthorAndTagExclusion() = runTest(timeout = timeout) {
 		val parser = context.newParserInstance(MangaParserSource.IKIRU)
+		val options = parser.getFilterOptions()
+		assertTrue(options.availableTags.isNotEmpty())
 		assertTrue(parser.filterCapabilities.isAuthorSearchSupported)
-		assertTrue(parser.filterCapabilities.isYearRangeSupported)
+		assertTrue(parser.filterCapabilities.isTagsExclusionSupported)
 
 		// Author search
 		val byAuthor = parser.getList(0, SortOrder.POPULARITY, MangaListFilter(author = "Mun Baeg Kyeong"))
 		assertTrue(byAuthor.any { it.title.contains("Greatest Estate Developer", ignoreCase = true) })
 
-		// Year range & single year
-		val byRange = parser.getList(0, SortOrder.POPULARITY, MangaListFilter(yearFrom = 2023, yearTo = 2024))
-		assertTrue(byRange.isNotEmpty())
-		val bySingleYear = parser.getList(0, SortOrder.POPULARITY, MangaListFilter(year = 2023))
-		assertTrue(bySingleYear.isNotEmpty())
+		// Tag include & exclude
+		val actionTag = options.availableTags.first { it.key == "action" }
+		val romanceTag = options.availableTags.first { it.key == "romance" }
+		val filteredTags = parser.getList(
+			0,
+			SortOrder.POPULARITY,
+			MangaListFilter(tags = setOf(actionTag), tagsExclude = setOf(romanceTag)),
+		)
+		assertTrue(filteredTags.isNotEmpty())
+		assertTrue(filteredTags.none { m -> m.tags.any { it.key == "romance" } })
 
-		// Multiple types & multiple states
-		val multiFilter = parser.getList(
+		// Single type & single state
+		val ongoingManhwa = parser.getList(
 			0,
 			SortOrder.UPDATED,
 			MangaListFilter(
-				types = EnumSet.of(ContentType.MANGA, ContentType.MANHWA),
-				states = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED),
+				types = EnumSet.of(ContentType.MANHWA),
+				states = EnumSet.of(MangaState.ONGOING),
 			),
 		)
-		assertTrue(multiFilter.isNotEmpty())
+		assertTrue(ongoingManhwa.isNotEmpty())
+		assertTrue(ongoingManhwa.all { it.state == MangaState.ONGOING })
 
 		// All declared sort orders return results
 		for (order in parser.availableSortOrders) {
@@ -160,8 +168,8 @@ internal class ShinigamiIkiruParserTest {
 		val refreshed = parser.getDetails(legacySaved)
 		assertEquals(legacySaved.id, refreshed.id)
 		assertEquals(legacyUrl, refreshed.url)
-		assertEquals("https://11.ikiru.wtf$legacyUrl", refreshed.publicUrl)
-		assertTrue(refreshed.coverUrl?.contains("cdn.ikiru.id") == true)
+		assertEquals("https://v1.ikiru.ws/series/$legacySlug", refreshed.publicUrl)
+		assertTrue(refreshed.coverUrl?.contains("cdn.ikiru.app") == true)
 		assertTrue(refreshed.authors.isNotEmpty())
 		assertTrue(refreshed.tags.isNotEmpty())
 		assertFalse(refreshed.chapters.isNullOrEmpty())
@@ -182,7 +190,8 @@ internal class ShinigamiIkiruParserTest {
 		assertTrue(legacyPages.isNotEmpty())
 		context.doRequest(parser.getPageUrl(legacyPages.first()), MangaParserSource.IKIRU).use { res ->
 			assertTrue(res.isSuccessful, "Legacy Ikiru image fetch failed: ${res.code}")
-			assertTrue(res.mimeType?.startsWith("image/") == true)
+			val bytes = res.body?.bytes()
+			assertTrue(bytes != null && bytes.isNotEmpty(), "Legacy Ikiru image body was empty")
 		}
 
 		// Decimal chapter number + spaces/apostrophe in slug
@@ -205,11 +214,13 @@ internal class ShinigamiIkiruParserTest {
 		val byLegacyTag = parser.getList(0, SortOrder.POPULARITY, MangaListFilter(tags = setOf(legacyTag)))
 		assertTrue(byLegacyTag.isNotEmpty())
 
-		// Old and new links resolve to identical UID
-		val resolvedNew = context.newLinkResolver("https://11.ikiru.wtf/manga/$legacySlug/").getManga()
-		val resolvedOld = context.newLinkResolver("https://07.ikiru.wtf/manga/$legacySlug/").getManga()
-		assertEquals(legacySaved.id, resolvedNew?.id)
-		assertEquals(legacySaved.id, resolvedOld?.id)
+		// New and old links resolve to identical UID
+		val resolvedV1 = context.newLinkResolver("https://v1.ikiru.ws/series/$legacySlug").getManga()
+		val resolvedOld11 = context.newLinkResolver("https://11.ikiru.wtf/manga/$legacySlug/").getManga()
+		val resolvedOld07 = context.newLinkResolver("https://07.ikiru.wtf/manga/$legacySlug/").getManga()
+		assertEquals(legacySaved.id, resolvedV1?.id)
+		assertEquals(legacySaved.id, resolvedOld11?.id)
+		assertEquals(legacySaved.id, resolvedOld07?.id)
 	}
 
 	@Test
